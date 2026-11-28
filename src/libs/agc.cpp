@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/native_gpu/frameCapture.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -6041,6 +6042,11 @@ static void LogSubmit(const char* what, uint32_t queue, uint32_t size_in_dwords)
 // title's main and AGR rings, else they share one.
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords, uint32_t queue = 0) {
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
+	// Frame capture: the buffer exactly as the title wrote it, before anything translates it.
+	Libs::Graphics::NativeGpu::Capture::OnSubmit(queue == Libs::Graphics::NativeGpu::kGuestAgrQueue
+	                                                 ? Libs::Graphics::NativeGpu::Capture::SubmitKind::AgrDcb
+	                                                 : Libs::Graphics::NativeGpu::Capture::SubmitKind::Dcb,
+	                                             queue, dcb, size_in_dwords);
 	EXIT_IF(g_renderer == nullptr);
 	Libs::Graphics::NativeGpu::ShadowNoteDcbSubmit();
 	LogSubmit("dcb", queue, size_in_dwords);
@@ -6171,6 +6177,7 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 	}
 
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
+	Libs::Graphics::NativeGpu::Capture::OnSubmit(Libs::Graphics::NativeGpu::Capture::SubmitKind::Acb, queue, acb, size_in_dwords);
 	LogSubmit("acb", queue, size_in_dwords);
 
 	EXIT_IF(g_renderer == nullptr);

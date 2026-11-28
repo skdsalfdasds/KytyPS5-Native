@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/native_gpu/frameCapture.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/exitVideo.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -27,6 +28,7 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
@@ -486,6 +488,18 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+		// Ctrl+7: frame capture of the next frame(s) (frameCapture.h; KYTY_CAPTURE_MODE, KYTY_CAPTURE_FRAMES). The
+		// physical 7 key, whatever the layout.
+		if (event->key.scancode == SDL_SCANCODE_7 && (event->key.mod & SDL_KMOD_CTRL) != 0) {
+			if (pressed) {
+				const char* frames = std::getenv("KYTY_CAPTURE_FRAMES");
+				char        reply[256];
+				NativeGpu::Capture::Request(frames != nullptr ? static_cast<uint32_t>(std::strtoul(frames, nullptr, 0)) : 1u, -1, reply,
+				                            sizeof(reply));
+				std::fprintf(stderr, "%s", reply);
+			}
+			return;
+		}
 		switch (event->key.key) {
 			case SDLK_F7:
 				if (pressed) {
@@ -511,7 +525,7 @@ void WindowContext::ProcessEvent(double time_s) {
 #endif
 			case SDLK_F2:
 				if (pressed) {
-					if ((event->key.mod & SDL_KMOD_SHIFT) != 0) {
+					if ((event->key.mod & SDL_KMOD_CTRL) != 0) {
 						TogglePerformanceOverlayDetails();
 					} else {
 						TogglePerformanceOverlay();

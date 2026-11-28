@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/native_gpu/frameCapture.h"
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -323,6 +324,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	NativeGpu::Capture::OnSpirv(id, key.hash, stage, result.spirv);
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
@@ -395,6 +397,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
+		if (NativeGpu::Capture::Open()) {
+			NativeGpu::Capture::OnVulkanBind(params.hash, params.Base(), ShaderRecompiler::StageName(options.stage), params.code,
+			                                 module.id);
+		}
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data_cursor);
 		return &module;
@@ -402,7 +408,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
-		if (cached.skip_dispatch) return nullptr;
+		if (cached.skip_dispatch) {
+			NativeGpu::Capture::OnVulkanSkip(params.hash, params.Base(), ShaderRecompiler::StageName(options.stage),
+			                                 "dispatch skipped by the recompiler (cached)");
+			return nullptr;
+		}
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
@@ -429,6 +439,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
 			                 params.hash, source.unsupported_call_pc);
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+			NativeGpu::Capture::OnVulkanSkip(params.hash, params.Base(), ShaderRecompiler::StageName(options.stage),
+			                                 "unsupported GPU-selected callable target: dispatch skipped");
 			return nullptr;
 		}
 	}
@@ -465,6 +477,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				                 "reason=shader resource specialization failed; rendering is incomplete",
 				                 params.hash);
 				program.skip_dispatch = true;
+				NativeGpu::Capture::OnVulkanSkip(params.hash, params.Base(), ShaderRecompiler::StageName(options.stage),
+				                                 "shader resource specialization failed: dispatch skipped");
 				return nullptr;
 			}
 		}

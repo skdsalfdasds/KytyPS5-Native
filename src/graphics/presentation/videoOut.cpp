@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/native_gpu/frameCapture.h"
 #include "graphics/native_gpu/nativeShadow.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
@@ -1508,6 +1509,10 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		                                  [&](uint64_t addr, uint64_t bytes) {
 			                                  return m_presenter.Renderer().DownloadMemoryForDebug(addr, bytes);
 		                                  });
+		Graphics::NativeGpu::Capture::OnPresent(source_info.data.address, source_info.data.size, source_info.extent.width,
+		                                        source_info.extent.height, source_info.bytes_per_block,
+		                                        static_cast<uint32_t>(source_info.pixel_format),
+		                                        static_cast<uint32_t>(source_info.tile_mode), EopFlipContext(request_id));
 		if (Graphics::NativeGpu::ShadowShowsNativeFrames()) {
 			// In primary mode Kyty never rendered this surface, so its cached copies are stale and
 			// must not be written back over the native result.
@@ -2815,6 +2820,7 @@ KYTY_SYSV_ABI int VideoOutSubmitFlip(int handle, int index, int flip_mode, int64
 	if (result != OK) {
 		return result;
 	}
+	Graphics::NativeGpu::Capture::OnFlipRequest(handle, index, flip_mode, flip_arg, false, 0);
 	// On the PS5 a CPU flip goes to the display at the next vblank whatever the GPU is doing.
 	if (driver.GetFlipQueue().TryDirect(request_id, false)) {
 		return OK;
@@ -2860,6 +2866,8 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 	if (result != OK) {
 		return result;
 	}
+	// Frame capture: a flip a command buffer carries (its R_FLIP), reserved as Kyty's command processor reaches it.
+	Graphics::NativeGpu::Capture::OnFlipRequest(handle, index, flip_mode, flip_arg, true, EopFlipContext(request_id));
 	// The R_FLIP point the GPU has passed: a direct buffer goes to the display now, and the caller's
 	// deferred CompleteFlip finds nothing to complete.
 	if (m_impl->GetFlipQueue().TryDirect(request_id, true)) {
@@ -2915,6 +2923,7 @@ int VideoOutDriver::SubmitEopFlip(int handle, int index, int flip_mode, int64_t 
 		if (result == OK) {
 			EXIT_IF(request_id == 0);
 			*ctx = EopFlipContext(request_id);
+			Graphics::NativeGpu::Capture::OnFlipRequest(handle, index, flip_mode, flip_arg, true, *ctx);
 			// Native rendering: the buffer this context's flip shows (ShadowAddDisplayCopy).
 			if (const auto* port = m_impl->Get(handle); port != nullptr) {
 				Graphics::NativeGpu::ShadowNoteFlipContext(

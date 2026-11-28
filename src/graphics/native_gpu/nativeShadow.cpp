@@ -1,5 +1,6 @@
 #include "graphics/native_gpu/nativeShadow.h"
 
+#include "graphics/native_gpu/frameCapture.h"
 #include "graphics/native_gpu/nativeAcbNullGate.h"
 #include "graphics/native_gpu/nativeJobsAhead.h"
 #include "graphics/native_gpu/nativePm4.h"
@@ -1036,7 +1037,7 @@ void StartControlSocket() {
 		std::fprintf(stderr, "native shadow: control socket %s failed: %s\n", path, std::strerror(errno));
 		return;
 	}
-	std::fprintf(stderr, "native shadow: control socket %s (dump [N], crumbs N, cpshadow, ping)\n", path);
+	std::fprintf(stderr, "native shadow: control socket %s (dump [N], crumbs N, capture [N] [full|refs], cpshadow, ping)\n", path);
 	std::thread([fd] {
 		for (;;) {
 			const int c = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -1054,7 +1055,7 @@ void StartControlSocket() {
 					line.push_back(ch);
 					continue;
 				}
-				char     reply[128];
+				char     reply[256];
 				unsigned count = 0;
 				if (line == "ping") {
 					std::snprintf(reply, sizeof(reply), "pong\n");
@@ -1073,11 +1074,17 @@ void StartControlSocket() {
 				} else if (std::sscanf(line.c_str(), "wtrap %u", &count) == 1) {
 					CmdTrapDemand(count);
 					std::snprintf(reply, sizeof(reply), "ok trapping command writes for %u flips (KYTY_CMD_TRAP=1)\n", count);
+				} else if (line == "capture" || line.rfind("capture ", 0) == 0) {
+					// capture [N] [full|refs]: a frame capture (frameCapture.h) of the next N frames.
+					unsigned frames = 0;
+					std::sscanf(line.c_str(), "capture %u", &frames);
+					const int full = line.find(" full") != std::string::npos ? 1 : (line.find(" refs") != std::string::npos ? 0 : -1);
+					Capture::Request(frames != 0 ? frames : 1u, full, reply, sizeof(reply));
 				} else if (line == "cpshadow") {
 					DemandedCpShadowCheck().store(true);
 					std::snprintf(reply, sizeof(reply), "ok comparing the CP shadow with the CPU copy when the gfx ring is next idle (cpshadow_N.txt)\n");
 				} else {
-					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, cpshadow, pad play FILE [ELAPSED], ping\n");
+					std::snprintf(reply, sizeof(reply), "unknown command; try: dump [N], crumbs N, capture [N] [full|refs], cpshadow, pad play FILE [ELAPSED], ping\n");
 				}
 				::send(c, reply, std::strlen(reply), MSG_NOSIGNAL);
 				line.clear();
@@ -1538,6 +1545,10 @@ public:
 	bool Submit(std::span<const uint32_t> dcb, bool acb = false, Pm4TranslateResult* out = nullptr,
 	            const std::vector<SourcePiece>* source = nullptr, bool agr = false, AcbTranslation* pre = nullptr) {
 		const double                t_enter = NowSecShadow();
+		// Frame capture (frameCapture.h): the buffer as the native path was given it, before inlining.
+		const uint32_t* const       cap_orig      = dcb.data();
+		const auto                  cap_orig_dw   = static_cast<uint32_t>(dcb.size());
+		const uint64_t              cap_source_va = source != nullptr && !source->empty() ? source->front().va : 0;
 		std::lock_guard<std::mutex> lock(m_mutex);
 		const double                t_locked = NowSecShadow();
 		m_wait_lock_s += t_locked - t_enter;
@@ -1639,7 +1650,31 @@ public:
 			ArmInjectLocked(acb, agr);
 		}
 		const double       t_core      = NowSecShadow();
+		if (pre == nullptr && Capture::Open()) {
+			Capture::OnTranslatorState(acb, cap_orig, cap_orig_dw, [&](std::FILE* f) { tr.DumpShadow(f); });
+		}
 		Pm4TranslateResult result      = pre != nullptr ? std::move(pre->result) : tr.Translate(dcb);
+		// Frame capture: what became of the buffer (the IB that ran, or why the Vulkan path got it).
+		auto cap_note = [&](Capture::NativeStatus status, std::span<const uint32_t> ib, uint32_t op, uint32_t at) {
+			if (!Capture::Open()) {
+				return;
+			}
+			Capture::TranslatedInfo info;
+			info.acb          = acb;
+			info.agr          = agr;
+			info.frame        = frame;
+			info.orig         = cap_orig;
+			info.orig_dw      = cap_orig_dw;
+			info.source_va    = cap_source_va;
+			info.flat         = dcb;
+			info.ib           = ib;
+			info.status       = status;
+			info.refused_op   = op;
+			info.refused_dw   = at;
+			info.flat_why     = flat_why.empty() ? nullptr : flat_why.c_str();
+			info.shader_addrs = result.shader_addrs;
+			Capture::OnTranslated(info);
+		};
 		if (result.injected) {
 			std::fprintf(stderr, "native inject: %s at dcb %llu (%s %llu carries it on scratch + %u)\n", InjectName(),
 			             static_cast<unsigned long long>(m_frames), kind, static_cast<unsigned long long>(frame), kInjectOffset);
@@ -1916,6 +1951,7 @@ public:
 		}
 
 		if (!result.ok) {
+			cap_note(Capture::NativeStatus::RefusedPacket, {}, result.unknown_op, result.unknown_dw);
 			for (uint32_t op: result.unknown_ops) {
 				if (m_unknown_ops.insert(op).second) {
 					std::fprintf(stderr, "native shadow: untranslatable packet op 0x%02x (first in %s %llu)\n", op, kind,
@@ -1981,6 +2017,7 @@ public:
 				}
 				AuditShadowRefusalLocked(audit_kind, frame, RefuseWhy::Validate, (result.ib[bad] >> 8u) & 0xffu, bad,
 				                         std::span<const uint32_t>(result.ib).subspan(bad));
+				cap_note(Capture::NativeStatus::RefusedValidate, result.ib, (result.ib[bad] >> 8u) & 0xffu, bad);
 				m_refused++;
 				return false;
 			}
@@ -1993,6 +2030,7 @@ public:
 				}
 				AuditShadowRefusalLocked(audit_kind, frame, RefuseWhy::ValidateResume, (result.cp_shadow_resume[bad] >> 8u) & 0xffu, bad,
 				                         std::span<const uint32_t>(result.cp_shadow_resume).subspan(bad));
+				cap_note(Capture::NativeStatus::RefusedResume, result.cp_shadow_resume, (result.cp_shadow_resume[bad] >> 8u) & 0xffu, bad);
 				m_refused++;
 				return false;
 			}
@@ -2013,6 +2051,7 @@ public:
 				WriteBreadcrumb(acb ? "acb" : "", frame, dcb, result, result.ib);
 			}
 			WriteDemandedCrumb(acb, frame, dcb, result.ib);
+			cap_note(Capture::NativeStatus::Native, result.ib, 0, 0);
 			if (m_trace_gpu) {
 				NoteLabelWriters(acb, result);
 			}
@@ -2080,6 +2119,7 @@ public:
 			WriteBreadcrumb(acb ? "acb" : "", frame, dcb, result, wrapped);
 		}
 		WriteDemandedCrumb(acb, frame, dcb, wrapped);
+		cap_note(Capture::NativeStatus::Native, wrapped, 0, 0);
 		// Pipelined: the IB joins the batch the pipeline submits with one CS once it has taken every
 		// queued buffer (FlushBatch). One BO-list validation then covers them all.
 		if (m_pipelined) {
